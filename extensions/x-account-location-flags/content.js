@@ -162,10 +162,17 @@
   const SOUTH_ASIA_BACKGROUND = '#fca5a5'; // Tailwind red-300
   const SOUTH_ASIA_TEXT = '#7f1d1d'; // Tailwind red-900
   const UNCERTAIN_BACKGROUND = '#fcd34d'; // Tailwind amber-300
+  const X_WEB_BEARER = 'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
+  const HYDRATION_RETRY_MS = 300;
+  const MAX_HYDRATION_RETRIES = 10;
 
   let scanTimer = null;
   let retryTimer = null;
   let retryAt = 0;
+  let blockRetryTimer = null;
+  let blockRetryAt = 0;
+  let hydrationTimer = null;
+  let hydrationRetries = 0;
   let xRequire;
   let usersModule;
   const blockChecks = new Map();
@@ -370,10 +377,11 @@
         }
       }
     }
-    // Public, logged-out X pages render name and handle as adjacent links to
-    // the same profile, without the data-testid containers used above. Match
-    // only within their small shared row: a handle alone (e.g. a biography
-    // mention) or a profile avatar must never be mistaken for a display name.
+    // X's Relay web app and public pages render name and handle as adjacent
+    // links to the same profile, without the legacy data-testid containers.
+    // Match only within their small shared row: a handle alone (e.g. a
+    // biography mention) or a profile avatar must never be mistaken for a
+    // display name.
     for (const handleLink of root.querySelectorAll('a[href]')) {
       if (handleLink.closest(USER_SELECTOR)) continue;
       const path = handleLink.getAttribute('href') || '';
@@ -452,10 +460,14 @@
       // React can retain the original DOM pointer after reusing a row.
       if (root?.stateNode?.current && root.stateNode.current !== root) fiber = fiber.alternate;
       let userId;
+      let relayUser = null;
+      let relayEnv = null;
+      let viewerContext = null;
+      let routerContext = null;
       for (; fiber; fiber = fiber.return) {
         const props = fiber.memoizedProps;
-        // X's tweet names carry userData, while list rows carry the same
-        // fields directly on their UserCell component.
+        // X's legacy tweet names carry userData, while list rows carry the
+        // same fields directly on their UserCell component.
         const account = props?.userData || (props?.testID === 'UserCell' ? props : null);
         if (!userId && account?.screenName?.toLowerCase() === username &&
             typeof account.userId === 'string' && /^[0-9]+$/.test(account.userId)) {
@@ -463,10 +475,46 @@
         }
         const store = props?.value?.store;
         if (typeof store?.dispatch === 'function' && typeof store.getState === 'function') {
-          return userId ? { store, userId } : null;
+          return userId ? { kind: 'legacy', store, userId } : null;
         }
+        const user = props?.user;
+        if (!relayUser && user && typeof user === 'object' &&
+            (typeof user.__id === 'string' || typeof user.rest_id === 'string')) {
+          relayUser = user;
+        }
+        const value = props?.value;
+        if (!viewerContext && value && typeof value === 'object' &&
+            typeof value.isLoggedIn === 'boolean' && 'viewerId' in value && 'viewer' in value) {
+          viewerContext = value;
+        }
+        const ctx = props?.router?.options?.context;
+        if (!routerContext && ctx && typeof ctx === 'object' &&
+            ('relayEnvironment' in ctx || 'isAuthenticated' in ctx || 'viewerId' in ctx)) {
+          routerContext = ctx;
+        }
+        const env = props?.environment || value?.environment || ctx?.relayEnvironment;
+        if (!relayEnv && typeof env?.getStore === 'function') relayEnv = env;
       }
-      return null;
+      if (!relayEnv || !relayUser) return null;
+      const source = relayEnv.getStore()?.getSource?.();
+      const recordId = typeof relayUser.__id === 'string' ? relayUser.__id : null;
+      const record = recordId ? source?.get?.(recordId) : null;
+      const restId = typeof record?.rest_id === 'string' ? record.rest_id :
+        typeof relayUser.rest_id === 'string' ? relayUser.rest_id : null;
+      if (!restId || !/^[0-9]+$/.test(restId)) return null;
+      const coreRef = record?.core?.__ref;
+      const core = coreRef ? source?.get?.(coreRef) : null;
+      const screenName = core?.screen_name || relayUser.core?.screen_name ||
+        record?.legacy?.screen_name;
+      if (typeof screenName !== 'string' || screenName.toLowerCase() !== username) return null;
+      return {
+        kind: 'relay',
+        env: relayEnv,
+        userId: restId,
+        recordId,
+        viewerContext,
+        routerContext
+      };
     } catch (_) {
       return null;
     }
@@ -476,6 +524,47 @@
     // X itself checks twid for session changes from other tabs.
     const cookie = document.cookie.match(/(?:^|;\s*)twid=([^;]*)/)?.[1];
     return cookie?.match(/^u(?:%3D|=)([0-9]+)$/i)?.[1];
+  }
+
+  function sessionCsrfToken() {
+    const cookie = document.cookie.match(/(?:^|;\s*)ct0=([^;]*)/)?.[1];
+    if (!cookie) return null;
+    try { return decodeURIComponent(cookie); } catch (_) { return cookie; }
+  }
+
+  function accountDelegationId(account) {
+    const id = account.routerContext?.accountContext?.delegation?.accountId;
+    return typeof id === 'string' && /^[0-9]+$/.test(id) ? id : null;
+  }
+
+  function relayViewerId(account) {
+    const viewer = account.viewerContext;
+    if (viewer) {
+      if (!viewer.isLoggedIn) return null;
+      return typeof viewer.viewerId === 'string' ? viewer.viewerId :
+        typeof viewer.viewer?.userId === 'string' ? viewer.viewer.userId : null;
+    }
+    const router = account.routerContext;
+    return router?.isAuthenticated && typeof router.viewerId === 'string'
+      ? router.viewerId : null;
+  }
+
+  function isAccountBlocking(account, users) {
+    if (account.kind === 'legacy') {
+      return users?.select(account.store.getState(), account.userId)?.blocking === true;
+    }
+    const source = account.env.getStore?.()?.getSource?.();
+    const record = account.recordId ? source?.get?.(account.recordId) : null;
+    const relRef = record?.relationship_perspectives?.__ref;
+    const rel = relRef ? source?.get?.(relRef) : null;
+    return rel?.blocking === true;
+  }
+
+  function isViewerReady(account, viewerId, users) {
+    if (account.kind === 'legacy') {
+      return users?.selectViewerUser(account.store.getState())?.id_str === viewerId;
+    }
+    return Boolean(sessionCsrfToken()) && relayViewerId(account) === viewerId;
   }
 
   function visibleForBlock(link) {
@@ -497,17 +586,23 @@
       Boolean(entry.accurate !== true && entry.source && isSouthAsianLocation(sourcePlace(entry.source)));
   }
 
-  function currentBlockTarget(store, users, viewerId, userId) {
+  function currentBlockTarget(account, users, viewerId) {
     if (!(settings?.autoBlockSouthAsia || settings?.autoBlockNameSymbols) ||
         sessionViewerId() !== viewerId) return null;
-    const current = store.getState();
-    if (users.selectViewerUser(current)?.id_str !== viewerId ||
-        users.select(current, userId)?.blocking) return null;
-    return findHandles().find(item => {
-      if (item.placement !== 'header' || !visibleForBlock(item.link)) return false;
-      const account = renderedAccount(item.link, item.username);
-      return account?.userId === userId && account.store === store;
-    });
+    if (!isViewerReady(account, viewerId, users) || isAccountBlocking(account, users)) return null;
+    const delegationId = accountDelegationId(account);
+    if (delegationId === account.userId) return null;
+    for (const item of findHandles()) {
+      if (item.placement !== 'header' || !visibleForBlock(item.link)) continue;
+      const current = renderedAccount(item.link, item.username);
+      if (!current || current.kind !== account.kind || current.userId !== account.userId) continue;
+      if (account.kind === 'legacy' ? current.store === account.store : current.env === account.env) {
+        if (!isViewerReady(current, viewerId, users) || isAccountBlocking(current, users)) return null;
+        if (accountDelegationId(current) !== delegationId) return null;
+        return { ...item, account: current };
+      }
+    }
+    return null;
   }
 
   function retryBlockCheck(key) {
@@ -515,17 +610,133 @@
     setTimeout(scheduleScan, LOOKUP_FAILURE_TTL);
   }
 
-  async function checkAutoBlock(username, { store, userId }, rule) {
+  function delayBlockRetry(until) {
+    blockRetryAt = Math.max(blockRetryAt, until);
+    if (blockRetryTimer !== null) clearTimeout(blockRetryTimer);
+    blockRetryTimer = setTimeout(() => {
+      blockRetryTimer = null;
+      blockRetryAt = 0;
+      scan();
+    }, Math.max(1, blockRetryAt - Date.now()));
+  }
+
+  function failBlockCheck(key, retryUntil) {
+    if (retryUntil > Date.now()) {
+      blockChecks.set(key, retryUntil);
+      delayBlockRetry(retryUntil);
+    } else {
+      retryBlockCheck(key);
+    }
+  }
+
+  function blockRateLimitUntil(response) {
+    const retryAfter = response.headers?.get?.('retry-after');
+    if (retryAfter) {
+      const seconds = Number(retryAfter);
+      const duration = Number.isFinite(seconds) && seconds > 0
+        ? seconds * 1000 : Date.parse(retryAfter) - Date.now();
+      if (Number.isFinite(duration) && duration > 0) return Date.now() + duration;
+    }
+    const reset = Number(response.headers?.get?.('x-rate-limit-reset'));
+    if (Number.isFinite(reset) && reset * 1000 > Date.now()) return reset * 1000;
+    return Date.now() + LOOKUP_FAILURE_TTL;
+  }
+
+  function markRelayUserBlocking(env, recordId) {
+    if (!recordId || typeof env?.commitUpdate !== 'function') return;
+    try {
+      const updater = rawStore => {
+        const store = rawStore?.wrappedJSObject || rawStore;
+        const user = store?.get?.(recordId);
+        if (!user) return;
+        let rel = user.getLinkedRecord('relationship_perspectives');
+        if (!rel) {
+          const relId = 'client:' + recordId + ':relationship_perspectives';
+          rel = store.get(relId) || store.create(relId, 'UserRelationshipPerspectives');
+          user.setLinkedRecord(rel, 'relationship_perspectives');
+        }
+        const wasFollowing = user.getValue('is_following') === true ||
+          rel.getValue('following') === true;
+        const wasFollowedBy = rel.getValue('followed_by') === true;
+        const counts = user.getLinkedRecord('relationship_counts');
+        if (wasFollowing && typeof counts?.getValue?.('followers') === 'number') {
+          counts.setValue(Math.max(0, counts.getValue('followers') - 1), 'followers');
+        }
+        if (wasFollowedBy && typeof counts?.getValue?.('following') === 'number') {
+          counts.setValue(Math.max(0, counts.getValue('following') - 1), 'following');
+        }
+        user.setValue(false, 'is_followed_by');
+        user.setValue(false, 'is_following');
+        rel.setValue(true, 'blocking');
+        rel.setValue(false, 'following');
+        rel.setValue(false, 'followed_by');
+      };
+      const page = window.wrappedJSObject;
+      const exported = typeof exportFunction === 'function' && page
+        ? exportFunction(updater, page) : updater;
+      env.commitUpdate(exported);
+    } catch (_) {}
+  }
+
+  async function executeBlock(account, users) {
+    if (account.kind === 'legacy') {
+      await account.store.dispatch(users.block(account.userId));
+      return { ok: isAccountBlocking(account, users) };
+    }
+    const csrf = sessionCsrfToken();
+    if (!csrf) return { ok: false };
+    const apiOrigin = location.hostname === 'twitter.com' ||
+      location.hostname?.endsWith?.('.twitter.com')
+      ? 'https://api.twitter.com' : 'https://api.x.com';
+    const headers = {
+      authorization: X_WEB_BEARER,
+      'content-type': 'application/x-www-form-urlencoded',
+      'x-csrf-token': csrf,
+      'x-twitter-auth-type': 'OAuth2Session',
+      'x-twitter-active-user': 'yes',
+      'x-twitter-client-language': document.documentElement?.getAttribute?.('lang') || 'en'
+    };
+    const delegationId = accountDelegationId(account);
+    if (delegationId) {
+      headers['x-act-as-user-id'] = delegationId;
+      headers['x-contributor-version'] = '1';
+    }
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timeout = controller ? setTimeout(() => controller.abort(), 10000) : null;
+    try {
+      const response = await fetch(apiOrigin + '/1.1/blocks/create.json', {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: 'user_id=' + encodeURIComponent(account.userId),
+        ...(controller ? { signal: controller.signal } : {})
+      });
+      if (response.status === 429) {
+        return { ok: false, retryAt: blockRateLimitUntil(response) };
+      }
+      if (!response.ok) return { ok: false };
+      const body = await response.json().catch(() => null);
+      if (body?.id_str !== account.userId) return { ok: false };
+      markRelayUserBlocking(account.env, account.recordId);
+      return { ok: true };
+    } finally {
+      if (timeout !== null) clearTimeout(timeout);
+    }
+  }
+
+  async function checkAutoBlock(username, account, rule) {
     let key;
     try {
       const viewerId = sessionViewerId();
-      if (!viewerId || viewerId === userId) return;
-      key = viewerId + ':' + userId + ':' + rule;
+      const { userId } = account;
+      const actorId = accountDelegationId(account) || viewerId;
+      if (!viewerId || viewerId === userId || actorId === userId) return;
+      if (Date.now() < blockRetryAt) return;
+      key = actorId + ':' + userId + ':' + rule;
       if (blockChecks.get(key) > Date.now()) return;
-      const users = getXUsersModule();
-      const state = store.getState();
-      if (users?.selectViewerUser(state)?.id_str !== viewerId || users.select(state, userId)?.blocking) return;
-      const target = currentBlockTarget(store, users, viewerId, userId);
+      const users = account.kind === 'legacy' ? getXUsersModule() : null;
+      if (!isViewerReady(account, viewerId, users) || isAccountBlocking(account, users)) return;
+      const target = currentBlockTarget(account, users, viewerId);
       if (!target) {
         blockChecks.delete(key);
         scheduleScan();
@@ -537,8 +748,8 @@
           blockChecks.delete(key);
           return;
         }
-        await store.dispatch(users.block(userId));
-        if (users.select(store.getState(), userId)?.blocking !== true) retryBlockCheck(key);
+        const outcome = await executeBlock(target.account, users);
+        if (!outcome.ok) failBlockCheck(key, outcome.retryAt);
         return;
       }
       if (!settings.autoBlockSouthAsia) return;
@@ -554,7 +765,7 @@
         }
         return;
       }
-      const current = currentBlockTarget(store, users, viewerId, userId);
+      const current = currentBlockTarget(account, users, viewerId);
       if (!current) {
         blockChecks.delete(key);
         scheduleScan();
@@ -563,13 +774,31 @@
       idEntries.set(userId, { ...result, expires: Date.now() + LOCATION_TTL });
       paintUsername(current.username);
       if (qualifiesForBlock(result)) {
-        await store.dispatch(users.block(userId));
-        if (users.select(store.getState(), userId)?.blocking !== true) retryBlockCheck(key);
+        const outcome = await executeBlock(current.account, users);
+        if (!outcome.ok) failBlockCheck(key, outcome.retryAt);
       }
     } catch (_) {
       if (key) retryBlockCheck(key);
       console.warn('[x-account-location-flags] Could not automatically block @' + username);
     }
+  }
+
+  function hasReactFiber(link) {
+    try {
+      const node = link.wrappedJSObject;
+      return Boolean(node && Object.keys(node).some(key => key.startsWith('__reactFiber$')));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function scheduleHydrationRetry() {
+    if (hydrationTimer !== null || hydrationRetries >= MAX_HYDRATION_RETRIES) return;
+    hydrationRetries++;
+    hydrationTimer = setTimeout(() => {
+      hydrationTimer = null;
+      scan();
+    }, HYDRATION_RETRY_MS);
   }
 
   function paint({ link, username, placement }, entry) {
@@ -589,11 +818,14 @@
     if (placement === 'header' && (candidate || idEntries.size)) {
       const account = renderedAccount(link, username);
       if (account) {
+        hydrationRetries = 0;
         if (candidate && visibleForBlock(link)) {
           void checkAutoBlock(username, account, nameCandidate ? 'name' : 'location');
         }
         const byId = idEntries.get(account.userId);
         if (byId?.expires > Date.now()) entry = byId;
+      } else if (candidate && sessionViewerId() && visibleForBlock(link) && !hasReactFiber(link)) {
+        scheduleHydrationRetry();
       }
     }
     const location = typeof entry?.country === 'string' ? entry.country.trim() : '';
@@ -818,7 +1050,7 @@
   }
 
   function prioritize(event) {
-    const target = event.target?.closest?.(USER_SELECTOR + ', article[data-testid="tweet"]');
+    const target = event.target?.closest?.(USER_SELECTOR + ', article');
     if (!target) return;
     const match = findHandles(target).find(({ link }) => visible(link));
     if (match) enqueue(match.username, true);
@@ -855,7 +1087,10 @@
     // visibility changes, but do not rescan in response to our style writes.
     if (mutations.some(mutation => mutation.type !== 'attributes' ||
       mutation.attributeName !== 'style' ||
-      mutation.target.dataset?.xAccountFlag !== 'true')) scheduleScan();
+      mutation.target.dataset?.xAccountFlag !== 'true')) {
+      hydrationRetries = 0;
+      scheduleScan();
+    }
   }).observe(document.documentElement, {
     childList: true, subtree: true, attributes: true,
     attributeFilter: ['href', 'alt', 'class', 'hidden', 'style'],

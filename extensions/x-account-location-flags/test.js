@@ -1552,3 +1552,355 @@ test('bio-only containers without account identity are not looked up', async () 
   assert.deepEqual(f.calls.map(call => call.username), ['otheraccount']);
   assert.equal(f.rows[0].children.length, 1, 'no account identity badge');
 });
+
+// Relay fixture mirrors X's React/Relay web app: linked name/handle rows with
+// no data-testid containers, a Relay environment, ViewerProvider and Router.
+function relayFixture(options = {}) {
+  const calls = [], fetchCalls = [], listeners = new Map();
+  const accounts = options.accounts || [
+    { handle: 'Alice', name: 'Alice', userId: '2' }
+  ];
+  const locations = options.locations || {};
+  const records = new Map();
+
+  function proxyRecord(id) {
+    const data = records.get(id);
+    if (!data) return undefined;
+    return {
+      getValue: key => data[key],
+      setValue: (value, key) => { data[key] = value; },
+      getLinkedRecord: key => {
+        const ref = data[key]?.__ref;
+        return ref ? proxyRecord(ref) : undefined;
+      },
+      setLinkedRecord: (record, key) => {
+        data[key] = { __ref: record.__id };
+      },
+      __id: id
+    };
+  }
+
+  const relayEnv = {
+    getStore: () => ({
+      getSource: () => ({
+        get: id => records.get(id)
+      })
+    }),
+    commitUpdate(updater) {
+      updater({
+        get: id => proxyRecord(id),
+        create: (id, typename) => {
+          records.set(id, { __id: id, __typename: typename });
+          return proxyRecord(id);
+        }
+      });
+    }
+  };
+
+  const viewerContext = options.viewerContext === undefined
+    ? { viewerId: '1', isLoggedIn: true, viewer: { userId: '1', screenName: 'Viewer' } }
+    : options.viewerContext;
+  const routerContext = {
+    relayEnvironment: relayEnv,
+    isAuthenticated: options.isAuthenticated ?? true,
+    viewerId: options.routerViewerId === undefined ? '1' : options.routerViewerId,
+    ...(options.delegationId ? { accountContext: { delegation: { accountId: options.delegationId } } } : {})
+  };
+  const routerFiber = { memoizedProps: { router: { options: { context: routerContext } } } };
+  const envFiber = { memoizedProps: { environment: relayEnv }, return: routerFiber };
+  const viewerFiber = viewerContext
+    ? { memoizedProps: { value: viewerContext }, return: envFiber } : envFiber;
+
+  function element(attrs = {}) {
+    return {
+      closest() { return null; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      ...attrs,
+      dataset: attrs.dataset || {}, style: attrs.style || {},
+      parentElement: null,
+      get firstChild() { return this.children?.[0] || null; },
+      get firstElementChild() { return this.children?.[0] || null; },
+      get nextElementSibling() {
+        const children = this.parentElement?.children || [];
+        return children[children.indexOf(this) + 1] || null;
+      },
+      remove() {
+        const children = this.parentElement?.children || [];
+        const index = children.indexOf(this);
+        if (index >= 0) children.splice(index, 1);
+        this.parentElement = null;
+      },
+      insertBefore(child, anchor) {
+        if (child.parentElement) child.remove();
+        const children = this.children ||= [];
+        const index = anchor ? children.indexOf(anchor) : children.length;
+        children.splice(index < 0 ? children.length : index, 0, child);
+        child.parentElement = this;
+      },
+      getAttribute(key) { return this.attrs?.[key] ?? null; },
+      setAttribute(key, value) { (this.attrs ||= {})[key] = value; },
+      removeAttribute(key) { if (this.attrs) delete this.attrs[key]; }
+    };
+  }
+
+  const allLinks = [], nameLinks = [], rows = [];
+  for (const acct of accounts) {
+    const recordId = acct.recordId || ('User:' + acct.userId);
+    const coreId = 'client:' + recordId + ':core';
+    records.set(coreId, { __id: coreId, screen_name: acct.recordScreenName ?? acct.handle });
+    const rec = {
+      __id: recordId,
+      __typename: 'User',
+      rest_id: acct.userId,
+      core: { __ref: coreId },
+      is_following: acct.following === true,
+      is_followed_by: acct.followedBy === true
+    };
+    if (acct.blocking !== undefined || acct.following !== undefined || acct.followedBy !== undefined) {
+      const relId = 'client:' + recordId + ':relationship_perspectives';
+      records.set(relId, {
+        __id: relId,
+        blocking: acct.blocking === true,
+        following: acct.following === true,
+        followed_by: acct.followedBy === true
+      });
+      rec.relationship_perspectives = { __ref: relId };
+    }
+    if (acct.followersCount !== undefined || acct.followingCount !== undefined) {
+      const countsId = 'client:' + recordId + ':relationship_counts';
+      records.set(countsId, {
+        __id: countsId,
+        followers: acct.followersCount ?? 0,
+        following: acct.followingCount ?? 0
+      });
+      rec.relationship_counts = { __ref: countsId };
+    }
+    records.set(recordId, rec);
+
+    const bounds = acct.offscreen
+      ? { top: 1500, bottom: 1520, left: 0, right: 80 }
+      : { top: 40, bottom: 60, left: 0, right: 80 };
+    const nameLink = element({
+      attrs: { href: '/' + acct.handle },
+      textContent: acct.name,
+      getBoundingClientRect: () => bounds,
+      checkVisibility: ({ opacityProperty }) => !opacityProperty || !acct.transparent
+    });
+    const handleLink = element({
+      attrs: { href: '/' + acct.handle, tabindex: '-1' },
+      textContent: '@' + acct.handle
+    });
+    const nameWrap = element({ children: [nameLink] });
+    const handleWrap = element({ children: [handleLink] });
+    const pairRow = element({
+      children: [nameWrap, handleWrap],
+      querySelectorAll: selector => selector === 'a[href]' ? [nameLink, handleLink] : []
+    });
+    nameLink.parentElement = nameWrap;
+    handleLink.parentElement = handleWrap;
+    nameWrap.parentElement = pairRow;
+    handleWrap.parentElement = pairRow;
+
+    const baseParent = acct.outerUser
+      ? { memoizedProps: { user: acct.outerUser }, return: viewerFiber } : viewerFiber;
+    const fiber = {
+      memoizedProps: { user: { rest_id: acct.userId, __id: recordId } },
+      return: baseParent
+    };
+    nameLink.wrappedJSObject = acct.deferHydration ? {} : { '__reactFiber$relay': fiber };
+    nameLink._attachHydratedFiber = () => {
+      nameLink.wrappedJSObject['__reactFiber$relay'] = fiber;
+    };
+    allLinks.push(nameLink, handleLink);
+    nameLinks.push(nameLink);
+    rows.push(nameWrap);
+  }
+
+  const document = {
+    documentElement: {
+      clientHeight: 800, clientWidth: 900,
+      getAttribute: name => name === 'lang' ? 'en' : null
+    },
+    visibilityState: 'visible',
+    cookie: options.cookie === undefined ? 'twid=u%3D1; ct0=csrf-token-123' : options.cookie,
+    querySelectorAll: selector => selector === 'a[href]' ? allLinks : [],
+    addEventListener(name, fn) { listeners.set(name, fn); },
+    createElement: () => element({ textContent: '' })
+  };
+  const window = {
+    innerHeight: 800, innerWidth: 900,
+    wrappedJSObject: {},
+    addEventListener(name, fn) { listeners.set(name, fn); }
+  };
+  const browser = {
+    storage: {
+      local: { async get(defaults) { return { ...defaults, ...options.settings }; } },
+      onChanged: { addListener() {} }
+    },
+    runtime: {
+      async sendMessage(message) {
+        calls.push(message);
+        if (message.type === 'lookup-id') return options.idLookup(message.userId);
+        return {
+          success: true,
+          country: Object.hasOwn(locations, message.username) ? locations[message.username] : 'Japan',
+          accurate: true, createdCountryAccurate: true
+        };
+      }
+    }
+  };
+  const fetch = async (url, init) => {
+    fetchCalls.push({ url, init });
+    if (options.fetchImpl) return options.fetchImpl(url, init);
+    const id = new URLSearchParams(init.body).get('user_id');
+    return response(200, { id_str: id });
+  };
+  load('content.js', {
+    document, window, browser, fetch, Headers, AbortController,
+    Date: options.clock || Date, Intl, URL, URLSearchParams,
+    cloneInto: value => value,
+    exportFunction: fn => fn,
+    setTimeout: options.setTimeout || setTimeout, clearTimeout,
+    location: { origin: 'https://x.com', hostname: 'x.com', href: 'https://x.com/home', pathname: '/home' },
+    MutationObserver: class { observe() {} }
+  });
+  const badge = index => rows[index].children.find(node => node.dataset?.xAccountFlag);
+  return { calls, fetchCalls, listeners, nameLinks, rows, badge, records, document, viewerContext };
+}
+
+test('Relay web app auto-block calls blocks/create.json and updates the Relay store', async () => {
+  const f = relayFixture({
+    accounts: [
+      { handle: 'Viewer', name: 'Viewer', userId: '1' },
+      { handle: 'Target', name: 'Target', userId: '2', following: true, followedBy: true,
+        followersCount: 10, followingCount: 5 },
+      { handle: 'AlreadyBlocked', name: 'AlreadyBlocked', userId: '3', blocking: true },
+      { handle: 'Offscreen', name: 'Offscreen', userId: '4', offscreen: true },
+      { handle: 'JapanUser', name: 'JapanUser', userId: '5' }
+    ],
+    locations: {
+      viewer: 'India', target: 'India', alreadyblocked: 'India',
+      offscreen: 'India', japanuser: 'Japan'
+    },
+    settings: { autoBlockSouthAsia: true },
+    idLookup: id => ({ success: true, country: id === '2' ? 'India' : 'Japan' })
+  });
+  await waitFor(() => f.fetchCalls.length === 1);
+  assert.equal(f.fetchCalls[0].url, 'https://api.x.com/1.1/blocks/create.json');
+  assert.equal(f.fetchCalls[0].init.method, 'POST');
+  assert.equal(f.fetchCalls[0].init.credentials, 'include');
+  assert.equal(f.fetchCalls[0].init.body, 'user_id=2');
+  assert.equal(f.fetchCalls[0].init.headers['x-csrf-token'], 'csrf-token-123');
+  assert.equal(f.fetchCalls[0].init.headers['x-twitter-auth-type'], 'OAuth2Session');
+  assert.equal(f.fetchCalls[0].init.headers['content-type'], 'application/x-www-form-urlencoded');
+  assert.match(f.fetchCalls[0].init.headers.authorization, /^Bearer /);
+  const rel = f.records.get('client:User:2:relationship_perspectives');
+  const counts = f.records.get('client:User:2:relationship_counts');
+  const user = f.records.get('User:2');
+  assert.equal(rel.blocking, true);
+  assert.equal(rel.following, false);
+  assert.equal(rel.followed_by, false);
+  assert.equal(user.is_following, false);
+  assert.equal(user.is_followed_by, false);
+  assert.equal(counts.followers, 9);
+  assert.equal(counts.following, 4);
+  assert.deepEqual(f.calls.filter(c => c.type === 'lookup-id').map(c => c.userId), ['2']);
+});
+
+test('Relay web app creates relationship_perspectives record when absent and supports name rules', async () => {
+  const f = relayFixture({
+    accounts: [{ handle: 'FlagUser', name: 'Hello 🏳️‍⚧️', userId: '20' }],
+    locations: { flaguser: 'Japan' },
+    settings: { autoBlockNameSymbols: true },
+    idLookup: () => { throw new Error('name-only blocking must not fetch location IDs'); }
+  });
+  await waitFor(() => f.fetchCalls.length === 1);
+  assert.equal(f.fetchCalls[0].init.body, 'user_id=20');
+  const user = f.records.get('User:20');
+  const rel = f.records.get(user.relationship_perspectives.__ref);
+  assert.equal(rel.blocking, true);
+  assert.equal(f.calls.some(c => c.type === 'lookup-id'), false);
+});
+
+test('Relay web app retries after SSR hydration and skips mismatched inner fibers', async () => {
+  const f = relayFixture({
+    accounts: [
+      { handle: 'Hydrating', name: 'Hydrating', userId: '30', deferHydration: true },
+      { handle: 'Mismatched', name: 'Mismatched', userId: '31', recordScreenName: 'SomeoneElse',
+        outerUser: { rest_id: '32', __id: 'User:32', core: { screen_name: 'Mismatched' } } }
+    ],
+    locations: { hydrating: 'India', mismatched: 'India' },
+    settings: { autoBlockSouthAsia: true },
+    idLookup: () => ({ success: true, country: 'India' })
+  });
+  await waitFor(() => f.badge(0) && f.badge(1));
+  assert.equal(f.fetchCalls.length, 0);
+  f.nameLinks[0]._attachHydratedFiber();
+  await waitFor(() => f.fetchCalls.length === 1);
+  assert.equal(f.fetchCalls[0].init.body, 'user_id=30');
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(f.fetchCalls.length, 1, 'must not fall back to outer user fiber');
+});
+
+test('Relay web app respects session guards, delegation headers and 429 backoff', async () => {
+  let now = Date.now();
+  let backoffTimer;
+  let attempts = 0;
+  const f = relayFixture({
+    accounts: [
+      { handle: 'DelegatedSelf', name: 'DelegatedSelf', userId: '99' },
+      { handle: 'Target', name: 'Target', userId: '40' }
+    ],
+    locations: { delegatedself: 'India', target: 'India' },
+    settings: { autoBlockSouthAsia: true },
+    delegationId: '99',
+    clock: { now: () => now },
+    setTimeout(callback, delay) {
+      if (delay >= 1000 && delay !== 10000) {
+        backoffTimer = { callback, delay };
+        return 1;
+      }
+      return setTimeout(callback, delay);
+    },
+    idLookup: () => ({ success: true, country: 'India' }),
+    fetchImpl: async (url, init) => {
+      attempts++;
+      if (attempts === 1) return response(429, {}, { 'retry-after': '45' });
+      const id = new URLSearchParams(init.body).get('user_id');
+      return response(200, { id_str: id });
+    }
+  });
+  await waitFor(() => backoffTimer);
+  assert.equal(f.fetchCalls.length, 1);
+  assert.equal(f.fetchCalls[0].init.body, 'user_id=40');
+  assert.equal(f.fetchCalls[0].init.headers['x-act-as-user-id'], '99');
+  assert.equal(f.fetchCalls[0].init.headers['x-contributor-version'], '1');
+  assert.ok(backoffTimer.delay >= 44000);
+  now += backoffTimer.delay;
+  backoffTimer.callback();
+  await waitFor(() => f.fetchCalls.length === 2);
+  assert.equal(f.records.get('client:User:40:relationship_perspectives')?.blocking, true);
+});
+
+test('Relay web app aborts block when ct0 is absent or viewer logs out', async () => {
+  let resolveLookup;
+  const pending = new Promise(resolve => { resolveLookup = resolve; });
+  const f = relayFixture({
+    accounts: [{ handle: 'Alice', name: 'Alice', userId: '50' }],
+    locations: { alice: 'India' },
+    settings: { autoBlockSouthAsia: true },
+    cookie: 'twid=u%3D1',
+    idLookup: () => pending
+  });
+  await waitFor(() => f.badge(0));
+  assert.equal(f.calls.some(c => c.type === 'lookup-id'), false, 'missing ct0 skips lookup');
+
+  f.document.cookie = 'twid=u%3D1; ct0=csrf-ok';
+  f.listeners.get('scroll')();
+  await waitFor(() => f.calls.some(c => c.type === 'lookup-id'));
+  f.viewerContext.isLoggedIn = false;
+  resolveLookup({ success: true, country: 'India' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.fetchCalls.length, 0);
+});
