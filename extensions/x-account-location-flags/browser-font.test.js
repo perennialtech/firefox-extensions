@@ -1251,3 +1251,137 @@ test('Firefox keeps new site inline layout values after badge removal',
       getComputedStyle(row).flexDirection, getComputedStyle(row).alignItems
     ]), ['row-reverse', 'flex-end', 'row-reverse', 'flex-end']);
   });
+
+test('Firefox auto-blocks visible accounts on X Relay post markup',
+  { timeout: 30_000 }, async t => {
+    const browser = await firefox.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.route('https://x.com/home', route => route.fulfill({
+      status: 200,
+      contentType: 'text/html',
+      body: `
+        <!doctype html>
+        <html lang="en">
+        <body>
+          <ul>
+            <li data-index="26">
+              <article class="flex flex-col gap-1">
+                <div class="flex items-center gap-1 min-w-0">
+                  <span id="name-row" class="max-w-full min-w-0 flex shrink-0 items-center gap-1">
+                    <a id="author-link" class="x-link" href="/trebelloffline">
+                      <div dir="auto">Trebell</div>
+                    </a>
+                  </span>
+                  <span class="flex max-w-full min-w-0 items-center gap-2">
+                    <a class="x-link" tabindex="-1" href="/trebelloffline">
+                      <span dir="ltr">@trebelloffline</span>
+                    </a>
+                  </span>
+                </div>
+              </article>
+            </li>
+          </ul>
+        </body>
+        </html>
+      `
+    }));
+    await page.route('https://api.x.com/1.1/blocks/create.json', route => route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      headers: {
+        'access-control-allow-origin': 'https://x.com',
+        'access-control-allow-credentials': 'true'
+      },
+      body: JSON.stringify({ id_str: '1274427049155784710' })
+    }));
+    await page.goto('https://x.com/home');
+    await page.evaluate(() => {
+      document.cookie = 'twid=u%3D1; path=/';
+      document.cookie = 'ct0=test-csrf-token; path=/';
+      const records = new Map([
+        ['User:1274427049155784710', {
+          __id: 'User:1274427049155784710',
+          __typename: 'User',
+          rest_id: '1274427049155784710',
+          core: { __ref: 'client:User:1274427049155784710:core' }
+        }],
+        ['client:User:1274427049155784710:core', {
+          __id: 'client:User:1274427049155784710:core',
+          screen_name: 'trebelloffline'
+        }]
+      ]);
+      function proxy(id) {
+        const data = records.get(id);
+        if (!data) return undefined;
+        return {
+          __id: id,
+          getValue: k => data[k],
+          setValue: (v, k) => { data[k] = v; },
+          getLinkedRecord: k => data[k]?.__ref ? proxy(data[k].__ref) : undefined,
+          setLinkedRecord: (rec, k) => { data[k] = { __ref: rec.__id }; }
+        };
+      }
+      const env = {
+        getStore: () => ({ getSource: () => ({ get: id => records.get(id) }) }),
+        commitUpdate(updater) {
+          updater({
+            get: id => proxy(id),
+            create: (id, typename) => {
+              records.set(id, { __id: id, __typename: typename });
+              return proxy(id);
+            }
+          });
+        }
+      };
+      window.__relayRecords = records;
+      window.wrappedJSObject = window;
+      const authorLink = document.querySelector('#author-link');
+      authorLink.wrappedJSObject = authorLink;
+      authorLink['__reactFiber$test'] = {
+        memoizedProps: { user: { rest_id: '1274427049155784710', __id: 'User:1274427049155784710' } },
+        return: {
+          memoizedProps: { value: { viewerId: '1', isLoggedIn: true, viewer: { userId: '1' } } },
+          return: {
+            memoizedProps: { environment: env },
+            return: { memoizedProps: { router: { options: { context: { relayEnvironment: env, isAuthenticated: true, viewerId: '1' } } } } }
+          }
+        }
+      };
+      window.lookupCalls = [];
+      window.browser = {
+        storage: {
+          local: { async get(defaults) { return { ...defaults, autoBlockSouthAsia: true }; } },
+          onChanged: { addListener() {} }
+        },
+        runtime: {
+          async sendMessage(message) {
+            window.lookupCalls.push(message);
+            return {
+              success: true, country: 'India', source: 'India Android App',
+              accurate: true, createdCountryAccurate: true
+            };
+          }
+        }
+      };
+    });
+    const blockRequest = page.waitForRequest(req =>
+      req.url() === 'https://api.x.com/1.1/blocks/create.json' && req.method() === 'POST');
+    await page.addStyleTag({ path: path.join(__dirname, 'content.css') });
+    await page.addScriptTag({ path: path.join(__dirname, 'content.js') });
+
+    const req = await blockRequest;
+    assert.equal(req.postData(), 'user_id=1274427049155784710');
+    assert.equal(req.headers()['x-csrf-token'], 'test-csrf-token');
+    assert.equal(req.headers()['x-twitter-auth-type'], 'OAuth2Session');
+    await page.waitForFunction(() => {
+      const rec = window.__relayRecords.get('User:1274427049155784710');
+      const rel = rec?.relationship_perspectives?.__ref &&
+        window.__relayRecords.get(rec.relationship_perspectives.__ref);
+      return rel?.blocking === true;
+    });
+    assert.equal(await page.locator('#name-row > [data-x-account-flag]').textContent(), '🇮🇳 IND');
+    assert.deepEqual(await page.evaluate(() =>
+      window.lookupCalls.filter(c => c.type === 'lookup-id').map(c => c.userId)),
+    ['1274427049155784710']);
+  });
