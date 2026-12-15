@@ -177,6 +177,7 @@
   let xRequire;
   let usersModule;
   const blockChecks = new Map();
+  const blockedRows = new Map();
   const SETTING_DEFAULTS = {
     autoBlockSouthAsia: false, autoBlockUncertain: true, autoBlockNameSymbols: false,
     highlightUncertain: false
@@ -692,7 +693,7 @@
     } catch (_) {}
   }
 
-  async function executeBlock(account, users) {
+  async function executeBlock({ account, username }, users) {
     if (account.kind === 'legacy') {
       await account.store.dispatch(users.block(account.userId));
       return { ok: isAccountBlocking(account, users) };
@@ -731,6 +732,18 @@
       if (!response.ok) return { ok: false };
       const body = await response.json().catch(() => null);
       if (body?.id_str !== account.userId) return { ok: false };
+      // Relay removes the author when it replaces a post with a tombstone.
+      // Remember matching posts before the store update, never the containing
+      // post of a quoted author or a recycled row with a different account ID.
+      for (const { link, username: handle, placement } of findHandles()) {
+        if (placement !== 'header' || handle !== username || link.closest(QUOTE_SELECTOR)) continue;
+        const row = link.closest('article, [role="article"]')?.closest('li[data-index]');
+        if (!row) continue;
+        const author = renderedAccount(link, username);
+        if (author?.env === account.env && author.userId === account.userId) {
+          blockedRows.set(row, { index: row.dataset.index, link, href: link.getAttribute('href') });
+        }
+      }
       markRelayUserBlocking(account.env, account.recordId);
       return { ok: true };
     } finally {
@@ -762,7 +775,7 @@
           blockChecks.delete(key);
           return;
         }
-        const outcome = await executeBlock(target.account, users);
+        const outcome = await executeBlock(target, users);
         if (!outcome.ok) failBlockCheck(key, outcome.retryAt);
         return;
       }
@@ -788,7 +801,7 @@
       idEntries.set(userId, { ...result, expires: Date.now() + LOCATION_TTL });
       paintUsername(current.username);
       if (qualifiesForBlock(result)) {
-        const outcome = await executeBlock(current.account, users);
+        const outcome = await executeBlock(current, users);
         if (!outcome.ok) failBlockCheck(key, outcome.retryAt);
       }
     } catch (_) {
@@ -1007,6 +1020,16 @@
 
   function scan() {
     const now = Date.now();
+    for (const [row, previous] of blockedRows) {
+      const sameRow = row.isConnected && row.dataset.index === previous.index;
+      if (sameRow && previous.link && row.contains(previous.link) &&
+        previous.link.getAttribute('href') === previous.href) continue;
+      const unavailable = sameRow && row.textContent.trim() === 'This post is unavailable.' &&
+        !row.querySelector('article, [role="article"], a, button');
+      row.toggleAttribute('data-x-account-blocked-placeholder', unavailable);
+      if (unavailable) previous.link = null;
+      else blockedRows.delete(row);
+    }
     for (const [key, expiry] of blockChecks) {
       if (expiry <= now) blockChecks.delete(key);
     }
@@ -1107,7 +1130,7 @@
     }
   }).observe(document.documentElement, {
     childList: true, subtree: true, attributes: true,
-    attributeFilter: ['href', 'data-href', 'alt', 'class', 'hidden', 'style'],
+    attributeFilter: ['href', 'data-href', 'data-index', 'alt', 'class', 'hidden', 'style'],
     characterData: true
   });
   scan();
