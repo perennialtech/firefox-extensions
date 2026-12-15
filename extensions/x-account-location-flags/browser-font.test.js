@@ -634,6 +634,62 @@ test('Firefox keeps Relay quote chips separate from the outer post as X reuses a
     assert.deepEqual(await page.evaluate(() => window.lookups.sort()), ['alice', 'bob', 'carol']);
   });
 
+test('Firefox matches nested quote authors to their own status URLs',
+  { timeout: 30_000 }, async t => {
+    const browser = await firefox.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.setContent(`
+      <div data-slot="embedded-tweet-frame" class="embedded-tweet" role="link" data-href="/Studio/status/123">
+        <article>
+          <div class="x-middot-group">
+            <div>
+              <span id="studio">
+                <div dir="auto">Studio</div>
+                <div><span aria-label="Verified account"></span>
+                  <a href="/Company"><img alt="Company"></a>
+                </div>
+              </span>
+              <span><span dir="ltr">@Studio</span></span>
+            </div>
+          </div>
+          <div>Replying to <a href="/Studio"><span dir="ltr">@Studio</span></a></div>
+          <div class="embedded-tweet" role="link" data-href="/Alice/status/456">
+            <div class="x-avatar"><img alt="@Alice"></div>
+            <div class="x-middot-group">
+              <div>
+                <span id="nested"><div dir="auto">Alice</div></span>
+                <span><span id="nested-handle" dir="ltr">@Alice</span></span>
+              </div>
+              <span><span>8h</span></span>
+            </div>
+          </div>
+        </article>
+      </div>
+    `);
+    await page.evaluate(() => {
+      window.lookups = [];
+      window.browser = { runtime: { sendMessage: async ({ username }) => {
+        window.lookups.push(username);
+        return { success: true, country: username === 'alice' ? 'Canada' : 'United States' };
+      } } };
+    });
+    await page.addStyleTag({ path: path.join(__dirname, 'content.css') });
+    await page.addScriptTag({ path: path.join(__dirname, 'content.js') });
+    const studio = page.locator('#studio > [data-x-account-flag]');
+    const nested = page.locator('#nested > [data-x-account-flag]');
+    await studio.waitFor();
+    assert.deepEqual(await page.evaluate(() => window.lookups.toSorted()), ['alice', 'studio']);
+    assert.equal(await studio.textContent(), '🇺🇸 USA');
+    assert.equal(await nested.textContent(), '🇨🇦 CAN');
+    assert.equal(await page.locator('[data-x-account-flag]').count(), 2);
+
+    // A stale inner handle must not fall back to the enclosing quote's URL.
+    await page.locator('#nested-handle').evaluate(node => { node.textContent = '@Studio'; });
+    await nested.waitFor({ state: 'detached' });
+    assert.equal(await studio.textContent(), '🇺🇸 USA');
+  });
+
 test('Firefox annotates the plain-text main header of a public X profile',
   { timeout: 30_000 }, async t => {
     const browser = await firefox.launch();
