@@ -4,6 +4,7 @@
 
   const USER_SELECTOR = '[data-testid="User-Name"], [data-testid="UserName"], ' +
     '[data-testid="UserCell"], [data-testid="UserDescription"]';
+  const QUOTE_SELECTOR = '[data-slot="embedded-tweet-frame"]';
   // X assigns its font to the name elements, not always their parent row.
   // Our sibling chips must not inherit Firefox's default serif font.
   const CHIP_FONT_FAMILY = 'TwitterChirp, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
@@ -398,6 +399,19 @@
         !link.querySelector('.x-avatar, [data-testid="Tweet-User-Avatar"], img[src*="/profile_images/"]') &&
         hasDisplayName(link));
       if (!name || seen.has(name)) continue;
+      seen.add(name);
+      found.push({ link: name, username, placement: 'header' });
+    }
+    // Relay quote cards render both author fields as plain text. Require the
+    // visible handle to agree with the card URL while X recycles timeline rows.
+    for (const handle of root.querySelectorAll(QUOTE_SELECTOR + ' .x-middot-group span > span[dir="ltr"]')) {
+      const frame = handle.closest(QUOTE_SELECTOR);
+      const match = /^\/([a-zA-Z0-9_]{1,15})\/status\/\d+\/?$/.exec(frame.dataset.href || '');
+      if (!match) continue;
+      const username = match[1].toLowerCase();
+      if (handle.textContent.trim().toLowerCase() !== '@' + username) continue;
+      const name = handle.parentElement.previousElementSibling?.querySelector(':scope > div[dir="auto"]');
+      if (!name || seen.has(name) || !isNameCandidate(name)) continue;
       seen.add(name);
       found.push({ link: name, username, placement: 'header' });
     }
@@ -1093,7 +1107,7 @@
     }
   }).observe(document.documentElement, {
     childList: true, subtree: true, attributes: true,
-    attributeFilter: ['href', 'alt', 'class', 'hidden', 'style'],
+    attributeFilter: ['href', 'data-href', 'alt', 'class', 'hidden', 'style'],
     characterData: true
   });
   scan();

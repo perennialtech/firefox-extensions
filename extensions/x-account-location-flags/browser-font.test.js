@@ -572,6 +572,68 @@ test('Firefox annotates public X name-handle pairs without data-testid container
     assert.deepEqual(await page.evaluate(() => window.lookupHandles), ['_voltcrash', 'alice']);
   });
 
+test('Firefox keeps Relay quote chips separate from the outer post as X reuses a card',
+  { timeout: 30_000 }, async t => {
+    const browser = await firefox.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.setContent(`
+      <article>
+        <div>
+          <span id="outer"><a href="/Alice"><div dir="auto">Alice</div></a></span>
+          <span><a href="/Alice" tabindex="-1"><span dir="ltr">@Alice</span></a></span>
+        </div>
+        <div data-slot="embedded-tweet-frame" role="link" data-href="/Bob/status/123">
+          <a aria-hidden="true" tabindex="-1" href="/Bob/status/123"></a>
+          <article>
+            <div class="x-middot-group">
+              <div data-anchor-to-hovered-child>
+                <div class="x-avatar"><img alt="@Bob"></div>
+                <div>
+                  <span id="quoted"><div dir="auto">Bob</div></span>
+                  <span><span id="handle" dir="ltr">@bob</span></span>
+                </div>
+              </div>
+              <span><span>13h</span></span>
+            </div>
+            <div dir="auto"><a href="/Other">@Other</a></div>
+          </article>
+        </div>
+      </article>
+    `);
+    await page.evaluate(() => {
+      window.lookups = [];
+      window.browser = { runtime: { sendMessage: async ({ username }) => {
+        window.lookups.push(username);
+        return { success: true, country: { alice: 'Japan', bob: 'Canada', carol: 'France' }[username] };
+      } } };
+    });
+    await page.addStyleTag({ path: path.join(__dirname, 'content.css') });
+    await page.addScriptTag({ path: path.join(__dirname, 'content.js') });
+    const outer = page.locator('#outer > [data-x-account-flag]');
+    const quoted = page.locator('#quoted > [data-x-account-flag]');
+    await outer.waitFor();
+    assert.deepEqual(await page.evaluate(() => window.lookups.sort()), ['alice', 'bob']);
+    assert.equal(await outer.textContent(), '🇯🇵 JPN');
+    assert.equal(await quoted.textContent(), '🇨🇦 CAN');
+    assert.equal(await quoted.evaluate(chip => chip.nextElementSibling.textContent), 'Bob');
+
+    // During recycling, the visible handle and the card URL can change in separate renders.
+    await page.evaluate(() => {
+      document.querySelector('#quoted > div').textContent = 'Carol';
+      document.querySelector('#handle').textContent = '@Carol';
+    });
+    await quoted.waitFor({ state: 'detached' });
+    assert.deepEqual(await page.evaluate(() => window.lookups.sort()), ['alice', 'bob']);
+    await page.locator('[data-slot="embedded-tweet-frame"]').evaluate(card => {
+      card.dataset.href = '/Carol/status/456';
+    });
+    await quoted.waitFor();
+    assert.deepEqual(await page.locator('[data-x-account-flag]').allTextContents(),
+      ['🇯🇵 JPN', '🇫🇷 FRA']);
+    assert.deepEqual(await page.evaluate(() => window.lookups.sort()), ['alice', 'bob', 'carol']);
+  });
+
 test('Firefox annotates the plain-text main header of a public X profile',
   { timeout: 30_000 }, async t => {
     const browser = await firefox.launch();
