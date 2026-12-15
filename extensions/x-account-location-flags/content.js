@@ -4,7 +4,8 @@
 
   const USER_SELECTOR = '[data-testid="User-Name"], [data-testid="UserName"], ' +
     '[data-testid="UserCell"], [data-testid="UserDescription"]';
-  const QUOTE_SELECTOR = '[data-slot="embedded-tweet-frame"]';
+  // Compact nested quotes omit the frame slot but still own a status URL.
+  const QUOTE_SELECTOR = ':is([data-slot="embedded-tweet-frame"], .embedded-tweet[role="link"])';
   // X assigns its font to the name elements, not always their parent row.
   // Our sibling chips must not inherit Firefox's default serif font.
   const CHIP_FONT_FAMILY = 'TwitterChirp, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
