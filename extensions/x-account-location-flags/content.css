@@ -13,6 +13,13 @@
   }
 }
 
+/* Leave a measurable row for X's virtual list to position the next post. */
+li[data-x-account-blocked-placeholder] {
+  height: 1px !important;
+  overflow: hidden !important;
+  visibility: hidden !important;
+}
+
 /* Keep each tagged profile mention together without changing X's inline styles. */
 [data-testid="UserDescription"] a:has(> [data-x-account-flag="true"]) {
   display: inline-flex;

@@ -1314,7 +1314,7 @@ test('Firefox keeps new site inline layout values after badge removal',
     ]), ['row-reverse', 'flex-end', 'row-reverse', 'flex-end']);
   });
 
-test('Firefox auto-blocks visible accounts on X Relay post markup',
+test('Firefox auto-blocks visible Relay authors and collapses only their unavailable timeline rows',
   { timeout: 30_000 }, async t => {
     const browser = await firefox.launch();
     t.after(() => browser.close());
@@ -1327,7 +1327,7 @@ test('Firefox auto-blocks visible accounts on X Relay post markup',
         <html lang="en">
         <body>
           <ul>
-            <li data-index="26">
+            <li data-index="26" style="position: absolute; width: 100%">
               <article class="flex flex-col gap-1">
                 <div class="flex items-center gap-1 min-w-0">
                   <span id="name-row" class="max-w-full min-w-0 flex shrink-0 items-center gap-1">
@@ -1410,6 +1410,26 @@ test('Firefox auto-blocks visible accounts on X Relay post markup',
           }
         }
       };
+      // X updates every mounted post by this author, including offscreen rows.
+      const row = authorLink.closest('li');
+      for (const index of [27, 28, 29]) {
+        const copy = row.cloneNode(true);
+        copy.dataset.index = index;
+        copy.style.transform = 'translateY(1719px)';
+        copy.querySelectorAll('[id]').forEach(node => node.removeAttribute('id'));
+        const link = copy.querySelector('a');
+        link.wrappedJSObject = link;
+        link['__reactFiber$test'] = authorLink['__reactFiber$test'];
+        if (index === 28) copy.querySelector('article > div').dataset.slot = 'embedded-tweet-frame';
+        if (index === 29) {
+          // Same handle, different rendered account.
+          link['__reactFiber$test'] = {
+            memoizedProps: { user: { rest_id: '42', core: { screen_name: 'trebelloffline' } } },
+            return: authorLink['__reactFiber$test'].return
+          };
+        }
+        row.parentElement.append(copy);
+      }
       window.lookupCalls = [];
       window.browser = {
         storage: {
@@ -1446,4 +1466,33 @@ test('Firefox auto-blocks visible accounts on X Relay post markup',
     assert.deepEqual(await page.evaluate(() =>
       window.lookupCalls.filter(c => c.type === 'lookup-id').map(c => c.userId)),
     ['1274427049155784710']);
+
+    // Relay replaces the article with a placeholder that carries no author ID.
+    await page.evaluate(() => {
+      const list = document.querySelector('ul');
+      list.insertAdjacentHTML('beforeend', '<li data-index="30"></li>');
+      for (const row of list.children) {
+        row.innerHTML = `<div><div class="flex flex-col"><div class="border-b border-divider">
+          <div class="bg-secondary overflow-hidden rounded-md">
+            <div class="text-body text-secondary">This post is unavailable.</div>
+          </div>
+        </div></div></div>`;
+      }
+    });
+    for (const index of [26, 27]) {
+      const row = page.locator(`li[data-index="${index}"]`);
+      await row.locator('.text-secondary').waitFor({ state: 'hidden', timeout: 3000 });
+      assert.equal(await row.evaluate(node => node.offsetHeight), 1);
+    }
+    for (const index of [28, 29, 30]) {
+      assert.equal(await page.locator(`li[data-index="${index}"] .text-secondary`).isVisible(), true);
+    }
+
+    // Reuse the same DOM nodes for a normal post and an unrelated placeholder.
+    await page.locator('li[data-index="26"]').evaluate(row => {
+      row.innerHTML = '<article>Another post</article>';
+    });
+    await page.locator('li[data-index="26"] article').waitFor();
+    await page.locator('li[data-index="27"]').evaluate(row => { row.dataset.index = '31'; });
+    await page.locator('li[data-index="31"] .text-secondary').waitFor();
   });
