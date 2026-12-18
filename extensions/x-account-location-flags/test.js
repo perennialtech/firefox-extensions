@@ -374,6 +374,10 @@ function contentFixture(options = {}) {
       }
     });
   }
+  for (const [id, data] of Object.entries(options.extraRecords || {})) {
+    records.set(id, { __id: id, ...data });
+  }
+
   const document = {
     documentElement: { clientHeight: 800, clientWidth: 900 },
     visibilityState: 'visible',
@@ -1567,6 +1571,7 @@ function relayFixture(options = {}) {
     const data = records.get(id);
     if (!data) return undefined;
     return {
+      getType: () => data.__typename,
       getValue: key => data[key],
       setValue: (value, key) => { data[key] = value; },
       getLinkedRecord: key => {
@@ -1576,6 +1581,9 @@ function relayFixture(options = {}) {
       setLinkedRecord: (record, key) => {
         data[key] = { __ref: record.__id };
       },
+      setLinkedRecords: (list, key) => {
+        data[key] = { __refs: Array.from(list, record => record.__id) };
+      },
       __id: id
     };
   }
@@ -1583,7 +1591,8 @@ function relayFixture(options = {}) {
   const relayEnv = {
     getStore: () => ({
       getSource: () => ({
-        get: id => records.get(id)
+        get: id => records.get(id),
+        getRecordIDs: () => [...records.keys()]
       })
     }),
     commitUpdate(updater) {
@@ -1715,6 +1724,10 @@ function relayFixture(options = {}) {
     allLinks.push(nameLink, handleLink);
     nameLinks.push(nameLink);
     rows.push(nameWrap);
+  }
+
+  for (const [id, data] of Object.entries(options.extraRecords || {})) {
+    records.set(id, { __id: id, ...data });
   }
 
   const document = {
@@ -1903,4 +1916,71 @@ test('Relay web app aborts block when ct0 is absent or viewer logs out', async (
   resolveLookup({ success: true, country: 'India' });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.fetchCalls.length, 0);
+});
+
+test('Relay web app covers quoted posts by a newly blocked author without disturbing other quotes', async () => {
+  const f = relayFixture({
+    accounts: [
+      { handle: 'Target', name: 'Target', userId: '2' },
+      { handle: 'Other', name: 'Other', userId: '3' }
+    ],
+    locations: { target: 'South Asia', other: 'United States' },
+    settings: { autoBlockSouthAsia: true },
+    idLookup: () => ({ success: true, country: 'South Asia', accurate: true, createdCountryAccurate: true }),
+    extraRecords: {
+      // Plain quoted tweet by Target -> should be wrapped in TweetWithVisibilityResults + interstitial.
+      'Tweet:100': { __typename: 'Tweet', quoted_tweet_results: { __ref: 'TweetResults:200' } },
+      'TweetResults:200': { __typename: 'TweetResults', result: { __ref: 'Tweet:200' } },
+      'Tweet:200': { __typename: 'Tweet', core: { __ref: 'Tweet:200:core' } },
+      'Tweet:200:core': { __typename: 'TweetCore', user_results: { __ref: 'Tweet:200:ur' } },
+      'Tweet:200:ur': { __typename: 'UserResults', result: { __ref: 'User:2' } },
+      // Quoted tweet already wrapped in TweetWithVisibilityResults without interstitial -> attach interstitial, keep existing fields.
+      'Tweet:101': { __typename: 'Tweet', quoted_tweet_results: { __ref: 'TweetResults:201' } },
+      'TweetResults:201': { __typename: 'TweetResults', result: { __ref: 'Vis:201' } },
+      'Vis:201': { __typename: 'TweetWithVisibilityResults', tweet: { __ref: 'Tweet:201' }, limited_action_results: { __ref: 'Limited:201' } },
+      'Tweet:201': { __typename: 'Tweet', core: { __ref: 'Tweet:201:core' } },
+      'Tweet:201:core': { __typename: 'TweetCore', user_results: { __ref: 'Tweet:201:ur' } },
+      'Tweet:201:ur': { __typename: 'UserResults', result: { __ref: 'User:2' } },
+      // Quoted tweet that already has an interstitial -> leave untouched.
+      'Tweet:102': { __typename: 'Tweet', quoted_tweet_results: { __ref: 'TweetResults:202' } },
+      'TweetResults:202': { __typename: 'TweetResults', result: { __ref: 'Vis:202' } },
+      'Vis:202': { __typename: 'TweetWithVisibilityResults', tweet: { __ref: 'Tweet:202' }, tweet_interstitial: { __ref: 'ExistingInt:202' } },
+      'ExistingInt:202': { __typename: 'ContextualTweetInterstitial', is_revealed: true },
+      'Tweet:202': { __typename: 'Tweet', core: { __ref: 'Tweet:202:core' } },
+      'Tweet:202:core': { __typename: 'TweetCore', user_results: { __ref: 'Tweet:202:ur' } },
+      'Tweet:202:ur': { __typename: 'UserResults', result: { __ref: 'User:2' } },
+      // Quoted tweet by Other -> leave untouched.
+      'Tweet:103': { __typename: 'Tweet', quoted_tweet_results: { __ref: 'TweetResults:203' } },
+      'TweetResults:203': { __typename: 'TweetResults', result: { __ref: 'Tweet:203' } },
+      'Tweet:203': { __typename: 'Tweet', core: { __ref: 'Tweet:203:core' } },
+      'Tweet:203:core': { __typename: 'TweetCore', user_results: { __ref: 'Tweet:203:ur' } },
+      'Tweet:203:ur': { __typename: 'UserResults', result: { __ref: 'User:3' } },
+      // Standalone non-quoted TweetResults by Target -> leave untouched for blockedAuthorGate.
+      'TweetResults:204': { __typename: 'TweetResults', result: { __ref: 'Tweet:204' } },
+      'Tweet:204': { __typename: 'Tweet', core: { __ref: 'Tweet:204:core' } },
+      'Tweet:204:core': { __typename: 'TweetCore', user_results: { __ref: 'Tweet:204:ur' } },
+      'Tweet:204:ur': { __typename: 'UserResults', result: { __ref: 'User:2' } }
+    }
+  });
+  await waitFor(() => f.fetchCalls.length === 1);
+
+  const wrappedResult = f.records.get(f.records.get('TweetResults:200').result.__ref);
+  assert.equal(wrappedResult.__typename, 'TweetWithVisibilityResults');
+  assert.equal(wrappedResult.tweet.__ref, 'Tweet:200');
+  const wrappedInt = f.records.get(wrappedResult.tweet_interstitial.__ref);
+  assert.equal(wrappedInt.__typename, 'ContextualTweetInterstitial');
+  assert.equal(wrappedInt.display_type, null);
+  assert.equal(wrappedInt.is_revealed, false);
+  const wrappedText = f.records.get(wrappedInt.text.__ref);
+  assert.equal(wrappedText.text, 'This post is from an account you blocked.');
+  assert.deepEqual(wrappedText.entities, { __refs: [] });
+
+  const updatedVis = f.records.get('Vis:201');
+  assert.equal(updatedVis.limited_action_results.__ref, 'Limited:201');
+  assert.equal(f.records.get(updatedVis.tweet_interstitial.__ref).is_revealed, false);
+
+  assert.equal(f.records.get('Vis:202').tweet_interstitial.__ref, 'ExistingInt:202');
+  assert.equal(f.records.get('ExistingInt:202').is_revealed, true);
+  assert.equal(f.records.get('TweetResults:203').result.__ref, 'Tweet:203');
+  assert.equal(f.records.get('TweetResults:204').result.__ref, 'Tweet:204');
 });
