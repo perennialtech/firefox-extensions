@@ -661,6 +661,31 @@
   function markRelayUserBlocking(env, recordId) {
     if (!recordId || typeof env?.commitUpdate !== 'function') return;
     try {
+      const source = env.getStore?.()?.getSource?.();
+      const quotedResultsIds = new Set();
+      if (typeof source?.getRecordIDs === 'function') {
+        for (const id of source.getRecordIDs()) {
+          const resultsId = source.get(id)?.quoted_tweet_results?.__ref;
+          if (!resultsId || quotedResultsIds.has(resultsId)) continue;
+          const resultRef = source.get(resultsId)?.result?.__ref;
+          const result = resultRef ? source.get(resultRef) : null;
+          if (!result) continue;
+          let tweet = null;
+          if (result.__typename === 'Tweet') {
+            tweet = result;
+          } else if (result.__typename === 'TweetWithVisibilityResults' &&
+            !result.tweet_interstitial?.__ref) {
+            tweet = result.tweet?.__ref ? source.get(result.tweet.__ref) : null;
+          }
+          if (!tweet) continue;
+          const core = tweet.core?.__ref ? source.get(tweet.core.__ref) : null;
+          const userResults = core?.user_results?.__ref ? source.get(core.user_results.__ref) : null;
+          if (userResults?.result?.__ref === recordId) {
+            quotedResultsIds.add(resultsId);
+          }
+        }
+      }
+      const page = window.wrappedJSObject;
       const updater = rawStore => {
         const store = rawStore?.wrappedJSObject || rawStore;
         const user = store?.get?.(recordId);
@@ -686,8 +711,38 @@
         rel.setValue(true, 'blocking');
         rel.setValue(false, 'following');
         rel.setValue(false, 'followed_by');
+        // Relay's quotedTweetResult does not subscribe to relationship_perspectives.blocking,
+        // so wrap quoted posts by the blocked author in X's native cover interstitial.
+        for (const resultsId of quotedResultsIds) {
+          const resultsRec = store.get(resultsId);
+          const current = resultsRec?.getLinkedRecord('result');
+          if (!current) continue;
+          const type = current.getType?.();
+          if (type !== 'Tweet' && type !== 'TweetWithVisibilityResults') continue;
+          if (type === 'TweetWithVisibilityResults' &&
+            current.getLinkedRecord('tweet_interstitial')) continue;
+          let target = current;
+          if (type === 'Tweet') {
+            const visId = 'client:' + resultsId + ':blocked_visibility';
+            target = store.get(visId) || store.create(visId, 'TweetWithVisibilityResults');
+            target.setLinkedRecord(current, 'tweet');
+            resultsRec.setLinkedRecord(target, 'result');
+          }
+          const intId = 'client:' + resultsId + ':blocked_interstitial';
+          const interstitial = store.get(intId) || store.create(intId, 'ContextualTweetInterstitial');
+          interstitial.setValue(null, 'display_type');
+          interstitial.setValue(false, 'is_revealed');
+          const textId = intId + ':text';
+          const textRec = store.get(textId) || store.create(textId, 'TimelineRichText');
+          textRec.setValue('This post is from an account you blocked.', 'text');
+          textRec.setLinkedRecords?.(
+            page && typeof cloneInto === 'function' ? cloneInto([], page) : [],
+            'entities'
+          );
+          interstitial.setLinkedRecord(textRec, 'text');
+          target.setLinkedRecord(interstitial, 'tweet_interstitial');
+        }
       };
-      const page = window.wrappedJSObject;
       const exported = typeof exportFunction === 'function' && page
         ? exportFunction(updater, page) : updater;
       env.commitUpdate(exported);

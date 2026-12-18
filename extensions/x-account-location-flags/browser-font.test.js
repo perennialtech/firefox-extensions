@@ -1552,3 +1552,226 @@ test('Firefox auto-blocks visible Relay authors and collapses only their unavail
     await page.locator('li[data-index="27"]').evaluate(row => { row.dataset.index = '31'; });
     await page.locator('li[data-index="31"] .text-secondary').waitFor();
   });
+
+test('Firefox auto-blocks visible Relay quoted authors and covers their quote cards',
+  { timeout: 30_000 }, async t => {
+    const browser = await firefox.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.route('https://x.com/home', route => route.fulfill({
+      status: 200,
+      contentType: 'text/html',
+      body: `
+        <!doctype html>
+        <html lang="en">
+        <body>
+          <ul>
+            <li data-index="0" data-key="tweet-2133749882422997384" style="position: absolute; inset-inline: 0px; top: 0px; contain: layout style; transform: translateY(0px);">
+              <div role="article" data-href="/thdxr/status/2133749882422997384">
+                <article class="flex flex-col gap-1" role="none">
+                  <div class="x-middot-group">
+                    <div id="outer-author" class="flex items-center gap-1 min-w-0">
+                      <span id="outer-name-row" class="max-w-full min-w-0 flex shrink-0 items-center gap-1">
+                        <a id="outer-link" href="/thdxr"><div dir="auto">dax</div></a>
+                      </span>
+                      <span><a tabindex="-1" href="/thdxr"><span dir="ltr">@thdxr</span></a></span>
+                    </div>
+                  </div>
+                  <div data-slot="embedded-tweet-frame" id="quote-frame" role="link" tabindex="0" class="embedded-tweet" data-href="/jaynitx/status/2133623052068147344">
+                    <a aria-hidden="true" href="/jaynitx/status/2133623052068147344" tabindex="-1"></a>
+                    <article id="quote-article">
+                      <div class="x-middot-group">
+                        <div class="flex min-w-0 items-center gap-1">
+                          <div class="x-avatar"><img alt="@jaynitx"></div>
+                          <div class="flex items-center gap-1 min-w-0">
+                            <span id="quote-name-row" class="max-w-full min-w-0 flex shrink-0 items-center gap-1">
+                              <div id="quote-name" dir="auto">Jaynit</div>
+                            </span>
+                            <span><span dir="ltr">@jaynitx</span></span>
+                          </div>
+                        </div>
+                      </div>
+                      <div dir="auto">Quoted body text</div>
+                    </article>
+                  </div>
+                </article>
+              </div>
+            </li>
+          </ul>
+        </body>
+        </html>
+      `
+    }));
+    await page.route('https://api.x.com/1.1/blocks/create.json', route => route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      headers: {
+        'access-control-allow-origin': 'https://x.com',
+        'access-control-allow-credentials': 'true'
+      },
+      body: JSON.stringify({ id_str: '1871582672121954304' })
+    }));
+    await page.goto('https://x.com/home');
+    await page.evaluate(() => {
+      document.cookie = 'twid=u%3D1; path=/';
+      document.cookie = 'ct0=test-csrf-token; path=/';
+      const records = new Map([
+        ['VXNlcjoyODcwMTAyODYx', {
+          __id: 'VXNlcjoyODcwMTAyODYx',
+          __typename: 'User',
+          rest_id: '2870102861',
+          core: { __ref: 'client:VXNlcjoyODcwMTAyODYx:core' }
+        }],
+        ['client:VXNlcjoyODcwMTAyODYx:core', {
+          __id: 'client:VXNlcjoyODcwMTAyODYx:core',
+          screen_name: 'thdxr'
+        }],
+        ['VXNlcjoxODcxNTgyNjcyMTIxOTU0MzA0', {
+          __id: 'VXNlcjoxODcxNTgyNjcyMTIxOTU0MzA0',
+          __typename: 'User',
+          rest_id: '1871582672121954304',
+          core: { __ref: 'client:VXNlcjoxODcxNTgyNjcyMTIxOTU0MzA0:core' }
+        }],
+        ['client:VXNlcjoxODcxNTgyNjcyMTIxOTU0MzA0:core', {
+          __id: 'client:VXNlcjoxODcxNTgyNjcyMTIxOTU0MzA0:core',
+          screen_name: 'jaynitx'
+        }],
+        ['VHdlZXQ6MjEzMzc0OTg4MjQyMjk5NzM4NA==', {
+          __id: 'VHdlZXQ6MjEzMzc0OTg4MjQyMjk5NzM4NA==',
+          __typename: 'Tweet',
+          quoted_tweet_results: { __ref: 'TweetResults:2133623052068147344' }
+        }],
+        ['TweetResults:2133623052068147344', {
+          __id: 'TweetResults:2133623052068147344',
+          __typename: 'TweetResults',
+          result: { __ref: 'VHdlZXQ6MjEzMzYyMzA1MjA2ODE0NzM0NA==' }
+        }],
+        ['VHdlZXQ6MjEzMzYyMzA1MjA2ODE0NzM0NA==', {
+          __id: 'VHdlZXQ6MjEzMzYyMzA1MjA2ODE0NzM0NA==',
+          __typename: 'Tweet',
+          core: { __ref: 'client:VHdlZXQ6MjEzMzYyMzA1MjA2ODE0NzM0NA==:core' }
+        }],
+        ['client:VHdlZXQ6MjEzMzYyMzA1MjA2ODE0NzM0NA==:core', {
+          __id: 'client:VHdlZXQ6MjEzMzYyMzA1MjA2ODE0NzM0NA==:core',
+          user_results: { __ref: 'client:VHdlZXQ6MjEzMzYyMzA1MjA2ODE0NzM0NA==:user_results' }
+        }],
+        ['client:VHdlZXQ6MjEzMzYyMzA1MjA2ODE0NzM0NA==:user_results', {
+          __id: 'client:VHdlZXQ6MjEzMzYyMzA1MjA2ODE0NzM0NA==:user_results',
+          result: { __ref: 'VXNlcjoxODcxNTgyNjcyMTIxOTU0MzA0' }
+        }]
+      ]);
+      function proxy(id) {
+        const data = records.get(id);
+        if (!data) return undefined;
+        return {
+          __id: id,
+          getType: () => data.__typename,
+          getValue: k => data[k],
+          setValue: (v, k) => { data[k] = v; },
+          getLinkedRecord: k => data[k]?.__ref ? proxy(data[k].__ref) : undefined,
+          setLinkedRecord: (rec, k) => { data[k] = { __ref: rec.__id }; },
+          setLinkedRecords: (list, k) => { data[k] = { __refs: list.map(rec => rec.__id) }; }
+        };
+      }
+      const quoteArticle = document.querySelector('#quote-article');
+      function renderQuoteFromStore() {
+        const frame = document.querySelector('#quote-frame');
+        const resRef = records.get('TweetResults:2133623052068147344')?.result?.__ref;
+        const res = resRef ? records.get(resRef) : null;
+        const intRef = res?.__typename === 'TweetWithVisibilityResults' ? res.tweet_interstitial?.__ref : null;
+        const interstitial = intRef ? records.get(intRef) : null;
+        if (interstitial && interstitial.is_revealed !== true) {
+          const text = records.get(interstitial.text?.__ref)?.text || '';
+          frame.querySelector('#quote-article')?.remove();
+          const cover = document.createElement('div');
+          cover.id = 'quote-cover';
+          cover.innerHTML = `<span>${text}</span><button id="reveal-quote" type="button">View</button>`;
+          cover.querySelector('#reveal-quote').addEventListener('click', () => {
+            interstitial.is_revealed = true;
+            renderQuoteFromStore();
+          });
+          frame.append(cover);
+        } else {
+          frame.querySelector('#quote-cover')?.remove();
+          if (!frame.querySelector('#quote-article')) frame.append(quoteArticle);
+        }
+      }
+      const env = {
+        getStore: () => ({
+          getSource: () => ({
+            get: id => records.get(id),
+            getRecordIDs: () => [...records.keys()]
+          })
+        }),
+        commitUpdate(updater) {
+          updater({
+            get: id => proxy(id),
+            create: (id, typename) => {
+              records.set(id, { __id: id, __typename: typename });
+              return proxy(id);
+            }
+          });
+          renderQuoteFromStore();
+        }
+      };
+      window.__relayRecords = records;
+      window.wrappedJSObject = window;
+      const sharedParent = {
+        memoizedProps: { value: { viewerId: '1', isLoggedIn: true, viewer: { userId: '1' } } },
+        return: {
+          memoizedProps: { environment: env },
+          return: { memoizedProps: { router: { options: { context: { relayEnvironment: env, isAuthenticated: true, viewerId: '1' } } } } }
+        }
+      };
+      const outerLink = document.querySelector('#outer-link');
+      outerLink.wrappedJSObject = outerLink;
+      outerLink['__reactFiber$test'] = {
+        memoizedProps: { user: { rest_id: '2870102861', __id: 'VXNlcjoyODcwMTAyODYx' } },
+        return: sharedParent
+      };
+      const quoteName = document.querySelector('#quote-name');
+      quoteName.wrappedJSObject = quoteName;
+      quoteName['__reactFiber$test'] = {
+        memoizedProps: { user: { rest_id: '1871582672121954304', __id: 'VXNlcjoxODcxNTgyNjcyMTIxOTU0MzA0' } },
+        return: sharedParent
+      };
+      window.lookupCalls = [];
+      window.browser = {
+        storage: {
+          local: { async get(defaults) { return { ...defaults, autoBlockSouthAsia: true }; } },
+          onChanged: { addListener() {} }
+        },
+        runtime: {
+          async sendMessage(message) {
+            window.lookupCalls.push(message);
+            if (message.username === 'thdxr') {
+              return { success: true, country: 'United States', source: 'United States App Store', accurate: true, createdCountryAccurate: true };
+            }
+            return { success: true, country: 'South Asia', source: 'South Asia App Store', accurate: true, createdCountryAccurate: true };
+          }
+        }
+      };
+    });
+    const blockRequests = [];
+    page.on('request', req => {
+      if (req.url() === 'https://api.x.com/1.1/blocks/create.json' && req.method() === 'POST') {
+        blockRequests.push(req.postData());
+      }
+    });
+    await page.addStyleTag({ path: path.join(__dirname, 'content.css') });
+    await page.addScriptTag({ path: path.join(__dirname, 'content.js') });
+
+    await page.locator('#quote-cover').waitFor();
+    assert.deepEqual(blockRequests, ['user_id=1871582672121954304']);
+    assert.equal(await page.locator('#quote-cover span').textContent(), 'This post is from an account you blocked.');
+    assert.equal(await page.locator('#outer-name-row > [data-x-account-flag]').textContent(), '🇺🇸 USA');
+    assert.equal(await page.locator('#quote-frame [data-x-account-flag]').count(), 0);
+    assert.equal(await page.locator('li[data-index="0"]').isVisible(), true);
+
+    // Revealing the covered quote keeps it visible and does not issue a duplicate block.
+    await page.locator('#reveal-quote').click();
+    await page.locator('#quote-name-row > [data-x-account-flag]').waitFor();
+    assert.equal(await page.locator('#quote-name-row > [data-x-account-flag]').textContent(), 'S Asia');
+    await page.waitForTimeout(200);
+    assert.deepEqual(blockRequests, ['user_id=1871582672121954304']);
+  });
